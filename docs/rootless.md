@@ -1,5 +1,7 @@
 # Rootless control: fake eufy cloud on the LAN
 
+See [emudhra.md](emudhra.md) for the certificate chain and how to sign with the weak intermediate.
+
 Run `x10-ctl` on any machine on the same LAN as the robot and point the robot's
 eufy API and MQTT traffic at it. The robot must trust the API's TLS certificate;
 it does not `trust` a self-signed one, but it trusts the eMudhra `emSign ECC

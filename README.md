@@ -113,7 +113,7 @@ commands). It proxies to x10-ctl; see [x10-keyboard/README.md](x10-keyboard/READ
 By default x10-ctl talks to the robot over port 9668 and needs MQTT (or the
 on-robot bus) for manual driving and telemetry. To get the MQTT path with no root
 on the robot, run a fake eufy API and MQTT broker on the LAN and point the robot's
-API/MQTT hostnames at it. See [docs/rootless.md](docs/rootless.md).
+API/MQTT hostnames at it. See [docs/rootless.md](docs/rootless.md) and [docs/emudhra.md](docs/emudhra.md) (certificate chain) for details.
 
 ### Example: Home Assistant
 
