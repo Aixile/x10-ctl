@@ -286,17 +286,33 @@ func (s *server) handleStation(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		st, err := s.local.StationStatus(ctx)
-		if err != nil {
-			replyErr(w, http.StatusServiceUnavailable, err)
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "source": "bus", "station": st,
+				"water_empty": st.ErrorCode&stationErrWaterEmpty != 0,
+				"waste_fault": st.ErrorCode&stationErrWasteFault != 0,
+				"no_dust_bag": st.ErrorCode&stationErrNoDustBag != 0,
+				"busy":        st.Work != 0,
+			})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "station": st,
-			"water_empty": st.ErrorCode&stationErrWaterEmpty != 0,
-			"waste_fault": st.ErrorCode&stationErrWasteFault != 0,
-			"no_dust_bag": st.ErrorCode&stationErrNoDustBag != 0,
-			"busy":        st.Work != 0,
-		})
+		if s.cloud != nil {
+			mst, mei := s.cloud.StationInfo()
+			if mst.Valid || mei.Valid {
+				pct, hasPct := mst.EffectiveWaterPercent()
+				waterEmpty := mei.WaterEmpty || (hasPct && pct == 0)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok": true, "source": "mqtt", "station": mst, "errors": mei,
+					"water_percent": pct, "has_water_percent": hasPct,
+					"water_empty": waterEmpty,
+					"waste_fault": mei.WasteFault,
+					"no_dust_bag": mei.NoDustBag,
+					"busy":        mst.Busy,
+				})
+				return
+			}
+		}
+		replyErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	if r.Method != http.MethodPost {

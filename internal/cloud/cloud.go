@@ -26,6 +26,8 @@ import (
 	"github.com/dhumpf/x10-ctl/internal/mqtt"
 	"github.com/dhumpf/x10-ctl/internal/pb"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +82,14 @@ type Cloud struct {
 	lastSeen  time.Time
 	lastErr   string
 	announced map[string]bool
+
+	station     dp.StationInfo
+	errInfo     dp.ErrorInfo
+	streamChans dp.StreamChannels
+	rooms       []dp.StreamRoom
+	mapID       int
+	mapName     string
+	roomsCache  string
 }
 
 // CloudState is the JSON the UI reads.
@@ -100,12 +110,13 @@ func NewCloud(sn, appName string) *Cloud {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	c := &Cloud{
-		sess:       hex.EncodeToString(b),
-		appDefault: appName,
-		sn:         sn,
-		dps:        map[int]string{},
-		battery:    -1,
-		announced:  map[string]bool{},
+		sess:        hex.EncodeToString(b),
+		appDefault:  appName,
+		sn:          sn,
+		dps:         map[int]string{},
+		battery:     -1,
+		announced:   map[string]bool{},
+		streamChans: dp.DefaultStreamChannels(),
 	}
 	c.cmdSeq.Store(100)
 	c.setTopics(appName, sn)
@@ -123,6 +134,100 @@ func (c *Cloud) HasBus() bool { return c != nil && c.bus != nil }
 // Used to decide whether falling back from the local path is worth trying.
 func (c *Cloud) Ready() bool {
 	return c != nil && c.bus != nil && c.bus.Status().Connected
+}
+
+type stateCacheDoc struct {
+	MapID     int             `json:"map_id"`
+	MapName   string          `json:"map_name,omitempty"`
+	Rooms     []dp.StreamRoom `json:"rooms,omitempty"`
+	Battery   *int            `json:"battery,omitempty"`
+	WorkState string          `json:"work_status,omitempty"`
+	Station   dp.StationInfo  `json:"station,omitempty"`
+	ErrInfo   dp.ErrorInfo    `json:"error_info,omitempty"`
+}
+
+// SetRoomsCache configures where protocol 41 rooms, map_id, and latest MQTT
+// state are persisted across restarts in rootless mode.
+func (c *Cloud) SetRoomsCache(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	c.mu.Lock()
+	c.roomsCache = path
+	if b, err := os.ReadFile(path); err == nil {
+		var doc stateCacheDoc
+		if json.Unmarshal(b, &doc) == nil {
+			if doc.MapID > 0 && c.mapID == 0 {
+				c.mapID = doc.MapID
+			}
+			if doc.MapName != "" && c.mapName == "" {
+				c.mapName = doc.MapName
+			}
+			if len(doc.Rooms) > 0 && len(c.rooms) == 0 {
+				c.rooms = doc.Rooms
+			}
+			if doc.Battery != nil && *doc.Battery >= 0 && c.battery < 0 {
+				c.battery = *doc.Battery
+			}
+			if doc.WorkState != "" && c.workState == "" {
+				c.workState = doc.WorkState
+			}
+			if doc.Station.Valid && !c.station.Valid {
+				c.station = doc.Station
+			}
+			if doc.ErrInfo.Valid && !c.errInfo.Valid {
+				c.errInfo = doc.ErrInfo
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *Cloud) saveRoomsCacheLocked() {
+	if c.roomsCache == "" {
+		return
+	}
+	var batPtr *int
+	if c.battery >= 0 {
+		bVal := c.battery
+		batPtr = &bVal
+	}
+	b, err := json.MarshalIndent(stateCacheDoc{
+		MapID:     c.mapID,
+		MapName:   c.mapName,
+		Rooms:     c.rooms,
+		Battery:   batPtr,
+		WorkState: c.workState,
+		Station:   c.station,
+		ErrInfo:   c.errInfo,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(c.roomsCache), 0o755)
+	_ = os.WriteFile(c.roomsCache, b, 0o600)
+}
+
+// StationInfo returns the latest dock and error/warning state decoded from MQTT.
+func (c *Cloud) StationInfo() (dp.StationInfo, dp.ErrorInfo) {
+	if c == nil {
+		return dp.StationInfo{}, dp.ErrorInfo{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.station, c.errInfo
+}
+
+// Rooms returns the latest room list and map identity decoded from protocol 41.
+func (c *Cloud) Rooms() ([]dp.StreamRoom, int, string) {
+	if c == nil {
+		return nil, 0, ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]dp.StreamRoom, len(c.rooms))
+	copy(out, c.rooms)
+	return out, c.mapID, c.mapName
 }
 
 // SetIdentity refreshes the serial once discovery learns it, so MQTT works with
@@ -270,15 +375,19 @@ func (c *Cloud) SetDryConfig(mode, duration string) error {
 
 // PollStatus is the app's clock poll: DP 153 carrying a bare epoch-microsecond
 // timestamp in field 1, sent every 60 s (eufy-cloud-protocol.md:245).
-//
-// It is here because a real client does it, not because it solves the battery
-// problem - it does not. DP 163 is published only when the percentage changes,
-// so no amount of polling produces one from a robot sitting at a steady charge.
-// The battery comes from the chassis bus instead, see local.go.
+// When the robot has not yet reported station/rooms state in this run, field 2
+// (force_sync = true, keepalive.proto) asks it to push a full stream sync.
 func (c *Cloud) PollStatus() error {
+	c.mu.RLock()
+	needSync := len(c.rooms) == 0
+	c.mu.RUnlock()
 	micros := uint64(time.Now().UnixMicro())
+	body := pb.FieldVarint(1, micros)
+	if needSync {
+		body = append(body, pb.FieldVarint(2, 1)...)
+	}
 	return c.SendDP(map[string]any{
-		strconv.Itoa(dp.DPWorkStatus): dp.DPValue(pb.FieldVarint(1, micros)),
+		strconv.Itoa(dp.DPWorkStatus): dp.DPValue(body),
 	})
 }
 
@@ -370,6 +479,8 @@ func (c *Cloud) Handle(topic string, payload []byte) {
 		c.answerRequest(p)
 	case 10:
 		log.Printf("cloud: OTA progress %s", compactData(p.Data))
+	case 41:
+		c.applyStream(p.Data)
 	case 4, 5:
 		// online/offline notices
 	default:
@@ -397,8 +508,10 @@ func decodePayload(raw json.RawMessage) (cloudPayload, error) {
 // learnTopic takes the reply topic from live traffic rather than assuming it.
 // After a factory reset the robot loses the app-name segment and publishes on
 // cmd//T2351/<sn>/res, so a hard-coded eufy_home would talk into the void.
+// Only cmd/*/res updates reqTopic/resTopic: protocol 41 arrives on biz/*/res
+// and must never hijack command publishing onto biz/*/req.
 func (c *Cloud) learnTopic(topic string) {
-	if !strings.HasSuffix(topic, "/res") {
+	if !strings.HasSuffix(topic, "/res") || !strings.HasPrefix(topic, "cmd/") {
 		return
 	}
 	req := strings.TrimSuffix(topic, "/res") + "/req"
@@ -438,13 +551,82 @@ func (c *Cloud) applyReport(data map[string]any) {
 		case dp.DPBatLevel:
 			if n, ok := v.(float64); ok {
 				c.battery = int(n)
+				c.saveRoomsCacheLocked()
 			}
 		case dp.DPWorkStatus:
 			// only when this report carried a state - they are partial
 			if state, ok := dp.WorkStateOf(v); ok {
 				c.workState = state
+				c.saveRoomsCacheLocked()
+			}
+		case dp.DPStation:
+			if st, ok := dp.ParseStation(v); ok {
+				c.station = st
+				c.saveRoomsCacheLocked()
+			}
+		case dp.DPErrWarning:
+			if ei, ok := dp.ParseErrorWarning(v); ok {
+				c.errInfo = ei
+				c.saveRoomsCacheLocked()
 			}
 		}
+	}
+}
+
+func (c *Cloud) applyStream(data map[string]any) {
+	chFloat, ok := data["channel_id"].(float64)
+	if !ok {
+		return
+	}
+	ch := int(chFloat)
+	hexData, _ := data["data"].(string)
+	if hexData == "" || hexData == "00" {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if ch == 250 {
+		if chans, ok := dp.ParseStreamMeta(hexData); ok {
+			c.streamChans = chans
+			log.Printf("cloud: stream channels map=%d outline=%d rooms=%d", chans.MapData, chans.RoomOutline, chans.RoomParams)
+		}
+		return
+	}
+
+	changed := false
+	switch ch {
+	case c.streamChans.RoomOutline:
+		if id, ok := dp.ParseStreamRoomOutline(hexData); ok && id > 0 && c.mapID != id {
+			c.mapID = id
+			changed = true
+			log.Printf("cloud: learned map_id=%d from room outline", id)
+		}
+	case c.streamChans.MapData:
+		if id, name, ok := dp.ParseStreamMap(hexData); ok {
+			if id > 0 && c.mapID != id {
+				c.mapID = id
+				changed = true
+			}
+			if name != "" && c.mapName != name {
+				c.mapName = name
+				changed = true
+			}
+		}
+	case c.streamChans.RoomParams:
+		if rooms, ok := dp.ParseStreamRooms(hexData); ok && len(rooms) > 0 {
+			c.rooms = rooms
+			changed = true
+			names := make([]string, 0, len(rooms))
+			for _, r := range rooms {
+				names = append(names, fmt.Sprintf("%d:%s", r.ID, r.Name))
+			}
+			log.Printf("cloud: learned %d room(s) from stream: %s", len(rooms), strings.Join(names, ", "))
+		}
+	}
+	if changed {
+		c.saveRoomsCacheLocked()
 	}
 }
 
@@ -477,6 +659,10 @@ func (c *Cloud) answerRequest(p cloudPayload) {
 		return
 	}
 	log.Printf("cloud: cloud_time answered, res_value=%d", ms)
+	go func() {
+		time.Sleep(time.Second)
+		_ = c.PollStatus()
+	}()
 }
 
 func compactData(data map[string]any) string {

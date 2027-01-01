@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/dhumpf/x10-ctl/internal/client"
+	"github.com/dhumpf/x10-ctl/internal/cloud"
 	"github.com/dhumpf/x10-ctl/internal/dp"
 	"github.com/dhumpf/x10-ctl/internal/mqtt"
 	"log"
@@ -245,6 +246,12 @@ func (h *haBridge) components() map[string]any {
 		"ent_cat":     "diagnostic",
 	})
 
+	cmps["error"] = h.component("sensor", "error", map[string]any{
+		"name":        "Error",
+		"state_topic": h.base + "/error",
+		"icon":        "mdi:alert-circle-outline",
+	})
+
 	cmps["water_level"] = h.component("select", "water_level", map[string]any{
 		"name":          "Water level",
 		"state_topic":   h.base + "/water_level",
@@ -299,9 +306,17 @@ func (h *haBridge) publishDiscovery() error {
 }
 
 // publishState reads the caches the Watch* goroutines already maintain, so a
-// tick costs no bus traffic.
+// tick costs no bus traffic. When not running on the robot, it falls back to
+// MQTT telemetry reported by the robot.
 func (h *haBridge) publishState() {
 	status, _ := h.srv.local.WorkStatus()
+	var cs cloud.CloudState
+	if h.srv.cloud != nil {
+		cs = h.srv.cloud.State()
+		if status == "" {
+			status = cs.Status
+		}
+	}
 
 	activity, ok := haActivity[status]
 	if !ok {
@@ -335,9 +350,15 @@ func (h *haBridge) publishState() {
 			charging = "ON"
 		}
 		h.pub(h.base+"/charging", charging)
+	} else if h.srv.cloud != nil && cs.Battery >= 0 {
+		h.pub(h.base+"/battery", fmt.Sprint(cs.Battery))
+		h.pub(h.base+"/charging", haOnOff(status == "docked" && cs.Battery < 100))
 	}
 	if status != "" {
 		h.pub(h.base+"/status", status)
+	}
+	if !h.srv.local.Available() {
+		h.publishMQTTStation()
 	}
 }
 
@@ -504,12 +525,11 @@ func (h *haBridge) sendCommand(ctx context.Context, body string) error {
 // confirmed on hardware. Room clean carries a param encoder that is proven, so
 // "clean the house" is every room rather than an enum value that does nothing.
 func (h *haBridge) startClean(ctx context.Context) error {
-	rooms, _, err := readRooms()
-	if err != nil {
-		return fmt.Errorf("no room list, so no whole-home clean: %w", err)
-	}
-	if len(rooms) == 0 {
-		return fmt.Errorf("the map has no rooms")
+	rooms, _, _, err := h.srv.resolveRooms()
+	if err != nil || len(rooms) == 0 {
+		log.Printf("ha: start -> no room list yet (%v), falling back to autoclean", err)
+		h.setPaused(false)
+		return h.method(ctx, "autoclean")
 	}
 	ids := make([]int, 0, len(rooms))
 	for _, r := range rooms {
@@ -523,17 +543,42 @@ func (h *haBridge) startClean(ctx context.Context) error {
 // Rooms are sorted so a repeated request produces identical bytes.
 func (h *haBridge) cleanRooms(ctx context.Context, rooms []int) error {
 	sort.Ints(rooms)
-	meta, err := readMapMeta()
+	mapID, err := h.srv.resolveMapID()
 	if err != nil {
 		return err
 	}
-	param := roomsParam(rooms, uint64(meta.ID), 1)
+	param := roomsParam(rooms, uint64(mapID), 1)
 	_, err = h.srv.modeCtrlParamCtx(ctx, dp.MethodRoomClean, param)
 	return err
 }
 
+func (h *haBridge) publishMQTTStation() {
+	if h.srv.cloud == nil {
+		return
+	}
+	mst, mei := h.srv.cloud.StationInfo()
+	if pct, ok := mst.EffectiveWaterPercent(); ok {
+		h.pub(h.base+"/water_tank", fmt.Sprint(pct))
+		h.pub(h.base+"/water_empty", haOnOff(mei.WaterEmpty || pct == 0))
+	} else if mei.Valid {
+		h.pub(h.base+"/water_empty", haOnOff(mei.WaterEmpty))
+	}
+	if mei.Valid {
+		h.pub(h.base+"/wastewater", haOnOff(mei.WasteFault))
+		h.pub(h.base+"/dust_bag", haOnOff(mei.NoDustBag))
+		h.pub(h.base+"/error", mei.Summary)
+	}
+	if mst.Valid {
+		h.pub(h.base+"/dock_busy", haOnOff(mst.Busy))
+	}
+}
+
 // publishStation reads the dock on its own slow tick.
 func (h *haBridge) publishStation() {
+	if !h.srv.local.Available() {
+		h.publishMQTTStation()
+		return
+	}
 	st, err := h.srv.local.StationStatus(context.Background())
 	if err != nil {
 		log.Printf("ha: station: %v", err)

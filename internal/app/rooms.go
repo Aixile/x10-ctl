@@ -106,16 +106,45 @@ func readRooms() ([]Room, string, error) {
 	return rooms, mapName, nil
 }
 
-func (s *server) handleRooms(w http.ResponseWriter, r *http.Request) {
+func (s *server) resolveRooms() ([]Room, int, string, error) {
 	rooms, mapName, err := readRooms()
+	if err == nil {
+		id := 0
+		if meta, merr := readMapMeta(); merr == nil && meta != nil {
+			id = meta.ID
+		}
+		return rooms, id, mapName, nil
+	}
+	if s.cloud != nil {
+		if sr, mapID, mname := s.cloud.Rooms(); len(sr) > 0 {
+			out := make([]Room, 0, len(sr))
+			for _, r := range sr {
+				out = append(out, Room{ID: r.ID, Name: r.Name, Index: r.Index})
+			}
+			return out, mapID, mname, nil
+		}
+	}
+	return nil, 0, "", err
+}
+
+func (s *server) resolveMapID() (int, error) {
+	if meta, err := readMapMeta(); err == nil && meta != nil && meta.ID > 0 {
+		return meta.ID, nil
+	}
+	if s.cloud != nil {
+		if _, mapID, _ := s.cloud.Rooms(); mapID > 0 {
+			return mapID, nil
+		}
+	}
+	_, err := readMapMeta()
+	return 0, err
+}
+
+func (s *server) handleRooms(w http.ResponseWriter, r *http.Request) {
+	rooms, id, mapName, err := s.resolveRooms()
 	if err != nil {
 		replyErr(w, http.StatusServiceUnavailable, err)
 		return
-	}
-	meta, _ := readMapMeta()
-	id := 0
-	if meta != nil {
-		id = meta.ID
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "map_id": id, "map_name": mapName, "rooms": rooms,
@@ -155,12 +184,12 @@ func (s *server) handleRoomClean(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.MapID == 0 {
-		meta, err := readMapMeta()
+		id, err := s.resolveMapID()
 		if err != nil {
 			replyErr(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		body.MapID = uint64(meta.ID)
+		body.MapID = uint64(id)
 	}
 	if body.CleanTimes == 0 {
 		body.CleanTimes = 1
