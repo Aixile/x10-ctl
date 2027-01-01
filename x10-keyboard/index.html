@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>X10 Keyboard Control</title>
+<style>
+  :root{--bg:#11141a;--card:#1a1f28;--line:#2b3340;--text:#e6e9ef;--dim:#98a2b3;--accent:#4cc9f0;--ok:#3ddc97;--warn:#ffb454;--bad:#ff6b6b;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  header{padding:18px 22px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  h1{margin:0;font-size:20px}
+  .tag{font-size:13px;color:var(--dim);border:1px solid var(--line);padding:2px 10px;border-radius:999px}
+  main{max-width:1100px;margin:0 auto;padding:20px;display:grid;grid-template-columns:1.1fr .9fr;gap:18px}
+  @media(max-width:820px){main{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+  h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim)}
+  .row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px dashed #2a313c}
+  .row:last-child{border-bottom:0}
+  .k{color:var(--dim)} .v{text-align:right;font-variant-numeric:tabular-nums}
+  .good{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+  .keys{width:100%;border-collapse:collapse}
+  .keys td{padding:5px 4px;border-bottom:1px solid #232a34}
+  kbd{background:#0d1015;border:1px solid #3a4452;border-radius:5px;padding:1px 7px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:#d8e0ea;white-space:nowrap}
+  .grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:10px}
+  .grid button{background:#222a35;color:var(--text);border:1px solid #3a4452;border-radius:8px;padding:10px 4px;cursor:pointer;font-size:13px}
+  .grid button small{display:block;color:var(--dim);font-size:11px}
+  .grid button:hover{border-color:var(--accent)}
+  #log{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:#c3cad5;max-height:230px;overflow:auto;white-space:pre-wrap}
+  #log div{padding:2px 0;border-bottom:1px solid #202731}
+  #driveHint{color:var(--dim);font-size:13px;margin-top:8px}
+  .badge{display:inline-flex;align-items:center;gap:6px}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--warn)}
+  .dot.ok{background:var(--ok)} .dot.bad{background:var(--bad)}
+</style>
+</head>
+<body>
+<header>
+  <h1>X10 Keyboard Control</h1>
+  <span class="badge"><span class="dot" id="dot"></span><span id="conn">connecting…</span></span>
+  <span class="tag">eufy X10 Pro Omni</span>
+</header>
+<main>
+  <section class="card">
+    <h2>Robot</h2>
+    <div class="row"><span class="k">Robot</span><span class="v" id="robotName">—</span></div>
+    <div class="row"><span class="k">IP</span><span class="v" id="host">—</span></div>
+    <div class="row"><span class="k">State</span><span class="v" id="workStatus">—</span></div>
+    <div class="row"><span class="k">MQTT</span><span class="v" id="mqtt">—</span></div>
+    <div class="row"><span class="k">Drive</span><span class="v" id="driveState">idle</span></div>
+    <div class="row"><span class="k">Last command</span><span class="v" id="lastCmd">—</span></div>
+  </section>
+
+  <section class="card">
+    <h2>Controls</h2>
+    <table class="keys">
+      <tr><td><kbd>↑</kbd> <kbd>W</kbd></td><td>forward</td></tr>
+      <tr><td><kbd>↓</kbd> <kbd>S</kbd></td><td>back</td></tr>
+      <tr><td><kbd>←</kbd> <kbd>A</kbd></td><td>left</td></tr>
+      <tr><td><kbd>→</kbd> <kbd>D</kbd></td><td>right</td></tr>
+      <tr><td><kbd>Space</kbd></td><td>brake + park (mops up)</td></tr>
+      <tr><td><kbd>H</kbd></td><td>dock (go home)</td></tr>
+      <tr><td><kbd>C</kbd></td><td>auto clean</td></tr>
+      <tr><td><kbd>P</kbd></td><td>pause</td></tr>
+      <tr><td><kbd>R</kbd></td><td>resume</td></tr>
+      <tr><td><kbd>Enter</kbd></td><td>stop</td></tr>
+      <tr><td><kbd>G</kbd></td><td>wash mop (go wash)</td></tr>
+      <tr><td><kbd>B</kbd></td><td>beep (find robot)</td></tr>
+    </table>
+    <div class="grid">
+      <button data-cmd="gohome"><small>H</small>Dock</button>
+      <button data-cmd="autoclean"><small>C</small>Auto clean</button>
+      <button data-cmd="pause"><small>P</small>Pause</button>
+      <button data-cmd="resume"><small>R</small>Resume</button>
+      <button data-cmd="stop"><small>Enter</small>Stop</button>
+    </div>
+    <div id="driveHint">Arrow driving needs the MQTT or bus path; if unavailable you will see a note here.</div>
+  </section>
+
+  <section class="card" style="grid-column:1/-1">
+    <h2>Log</h2>
+    <div id="log"></div>
+  </section>
+</main>
+<script>
+const DRIVE = {
+  ArrowUp:'forward', KeyW:'forward',
+  ArrowDown:'back', KeyS:'back',
+  ArrowLeft:'left', KeyA:'left',
+  ArrowRight:'right', KeyD:'right'
+};
+const COMMANDS = {
+  KeyH:'gohome', KeyC:'autoclean', KeyP:'pause', KeyR:'resume',
+  Enter:'stop', KeyG:'gowash', KeyB:'beep'
+};
+const pressed = new Set();
+let driveDir = null;
+let parkTimer = null;
+
+function log(msg){
+  const el = document.getElementById('log');
+  const t = new Date().toLocaleTimeString();
+  const d = document.createElement('div');
+  d.textContent = t + '  ' + msg;
+  el.appendChild(d);
+  while(el.children.length > 40) el.removeChild(el.firstChild);
+  el.scrollTop = el.scrollHeight;
+}
+function setDetail(msg){
+  document.getElementById('driveHint').textContent = msg;
+}
+async function api(path, opts){
+  opts = opts || {};
+  const r = await fetch(path, opts);
+  const text = await r.text();
+  let j; try { j = JSON.parse(text); } catch(e){ j = {ok:true, raw:text}; }
+  if (j && j.ok === undefined) j.ok = true;
+  return j;
+}
+async function sendCommand(cmd){
+  document.getElementById('lastCmd').textContent = cmd;
+  try {
+    const j = await api('/api/command', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({cmd:cmd})});
+    const via = j.bus ? ' ('+j.bus+')' : '';
+    log('command ' + cmd + ' -> ' + (j.ok ? 'ok'+via : (j.error || 'ok')+via));
+  } catch(e){ log('command ' + cmd + ' -> error'); }
+}
+async function sendMove(dir, park){
+  try {
+    const j = await api('/api/move?dir='+dir+(park?'&park=1':''), {method:'POST'});
+    const label = dir==='brake' ? (park?'brake+park':'brake') : dir;
+    if (j.ok) {
+      document.getElementById('driveState').textContent = label + ' · ' + (j.bus || 'ok');
+      log('move ' + label + ' -> ok (' + (j.bus || 'ok') + ')');
+    } else {
+      const err = j.error || 'failed';
+      document.getElementById('driveState').textContent = label + ' · ' + err;
+      if (dir !== 'brake') setDetail('Drive says: ' + err);
+      log('move ' + label + ' -> ' + err);
+    }
+  } catch(e){
+    document.getElementById('driveState').textContent = dir + ' · error';
+    log('move ' + dir + ' -> error');
+  }
+}
+function schedulePark(ms){
+  clearTimeout(parkTimer);
+  parkTimer = setTimeout(() => {
+    if (!driveDir) sendMove('brake', true);
+  }, ms);
+}
+function brakeAndPark(){
+  clearTimeout(parkTimer);
+  parkTimer = null;
+  driveDir = null;
+  sendMove('brake', true);
+}
+window.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  if (DRIVE[e.code]) {
+    e.preventDefault();
+    pressed.add(e.code);
+    clearTimeout(parkTimer);
+    driveDir = DRIVE[e.code];
+    sendMove(driveDir);
+  } else if (e.code === 'Space') {
+    e.preventDefault();
+    pressed.clear();
+    brakeAndPark();
+  } else if (COMMANDS[e.code]) {
+    e.preventDefault();
+    sendCommand(COMMANDS[e.code]);
+  }
+});
+window.addEventListener('keyup', e => {
+  if (!DRIVE[e.code]) return;
+  pressed.delete(e.code);
+  const still = [...pressed].filter(k => DRIVE[k]);
+  if (still.length) {
+    driveDir = DRIVE[still[still.length-1]];
+    clearTimeout(parkTimer);
+    sendMove(driveDir);
+  } else if (driveDir) {
+    driveDir = null;
+    sendMove('brake');
+    schedulePark(4000);
+  }
+});
+document.querySelectorAll('.grid button').forEach(b => {
+  b.addEventListener('click', () => sendCommand(b.dataset.cmd));
+});
+window.addEventListener('blur', () => {
+  if (driveDir) { driveDir = null; sendMove('brake'); schedulePark(4000); }
+});
+async function refresh(){
+  try {
+    const j = await api('/api/status');
+    const dot = document.getElementById('dot');
+    const conn = document.getElementById('conn');
+    if (j.ok) {
+      dot.className = 'dot ok'; conn.textContent = 'connected';
+      document.getElementById('robotName').textContent = (j.robot && j.robot.name) || '—';
+      document.getElementById('host').textContent = j.host || '—';
+      document.getElementById('workStatus').textContent = j.work_status || '—';
+    } else {
+      dot.className = 'dot bad'; conn.textContent = 'ok=false';
+      document.getElementById('robotName').textContent = (j.robot && j.robot.name) || '—';
+      document.getElementById('host').textContent = j.host || '—';
+      document.getElementById('workStatus').textContent = j.work_status || '—';
+    }
+    const m = j.mqtt || {};
+    document.getElementById('mqtt').textContent = m.connected ? ('connected ' + (m.endpoint || '')) : ((m.mode || 'off') + ' · not connected');
+  } catch(e) {
+    document.getElementById('dot').className = 'dot bad';
+    document.getElementById('conn').textContent = 'x10-ctl unreachable';
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
