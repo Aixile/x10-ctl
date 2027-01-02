@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -114,6 +115,9 @@ func Run() {
 	c := client.NewClient(*host, *port, *sn, *uid, *timeout)
 	d := client.NewDiscoverer(*cache)
 	cloud := cloud.NewCloud(*sn, *mqttApp)
+	if *cache != "" {
+		cloud.SetRoomsCache(filepath.Join(filepath.Dir(*cache), "x10-ctl-rooms.json"))
+	}
 	local := NewLocal()
 
 	stop := make(chan struct{})

@@ -32,7 +32,7 @@ const (
 	DPBatLevel    = 163 // Value 0-100, read only
 	DPRoomParams  = 170 // Raw   per-room clean parameters, sent before a clean
 	DPStation     = 173 // Raw   StationRequest: dock config and manual actions
-	dpErrWarning  = 177 // Raw   fault codes
+	DPErrWarning  = 177 // Raw   fault codes
 	dpCleanParams = 154 // Raw
 )
 

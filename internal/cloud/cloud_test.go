@@ -6,13 +6,16 @@ package cloud
 // wire format fails here rather than on the robot.
 
 import (
+	"encoding/hex"
 	"encoding/json"
-	"github.com/dhumpf/x10-ctl/internal/dp"
-	"github.com/dhumpf/x10-ctl/internal/mqtt"
-	"github.com/dhumpf/x10-ctl/internal/pb"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dhumpf/x10-ctl/internal/dp"
+	"github.com/dhumpf/x10-ctl/internal/mqtt"
+	"github.com/dhumpf/x10-ctl/internal/pb"
 )
 
 // The envelope's two non-obvious properties: payload is a serialised string,
@@ -214,4 +217,62 @@ func waitFor(t *testing.T, what string, cond func() (string, bool)) string {
 type e2eMsg struct {
 	Topic   string
 	Payload []byte
+}
+
+func TestLearnTopicIgnoresBizStream(t *testing.T) {
+	c := NewCloud("AMP00X0E00000000", "eufy_home")
+	wantReq := "cmd/eufy_home/T2351/AMP00X0E00000000/req"
+	c.learnTopic("biz/eufy_home/T2351/AMP00X0E00000000/res")
+	if got := c.State().ReqTopic; got != wantReq {
+		t.Errorf("biz topic hijacked reqTopic: got %q, want %q", got, wantReq)
+	}
+	c.learnTopic("cmd//T2351/AMP00X0E00000000/res")
+	if got := c.State().ReqTopic; got != "cmd//T2351/AMP00X0E00000000/req" {
+		t.Errorf("cmd topic did not update reqTopic: got %q", got)
+	}
+}
+
+func TestApplyStreamAndStationCacheRoundTrip(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "rooms.json")
+	c := NewCloud("AMP00X0E00000000", "eufy_home")
+	c.SetRoomsCache(cache)
+
+	// RoomOutline -> map_id 5
+	c.applyStream(map[string]any{
+		"channel_id": float64(4),
+		"data":       hex.EncodeToString(pb.Delim(pb.FieldVarint(1, 5))),
+	})
+	// RoomParams -> room 1 & room 2
+	r1 := append(pb.FieldVarint(1, 1), pb.FieldBytes(2, []byte("Bedroom"))...)
+	r2 := append(pb.FieldVarint(1, 2), pb.FieldBytes(2, []byte("Living Room"))...)
+	rp := append(pb.FieldBytes(2, r1), pb.FieldBytes(2, r2)...)
+	c.applyStream(map[string]any{
+		"channel_id": float64(5),
+		"data":       hex.EncodeToString(pb.Delim(rp)),
+	})
+	// DP 173 clean water 80% + DP 177 water empty error 6011
+	c.applyReport(map[string]any{
+		"163": float64(92),
+		"153": dp.DPValue(pb.FieldVarint(2, 3)),
+		"173": dp.DPValue(pb.FieldBytes(5, pb.FieldVarint(1, 80))),
+		"177": dp.DPValue(pb.FieldBytes(2, pb.Varint(6011))),
+	})
+
+	// Reload into a fresh Cloud instance from the cache file.
+	c2 := NewCloud("AMP00X0E00000000", "eufy_home")
+	c2.SetRoomsCache(cache)
+	rooms, mapID, _ := c2.Rooms()
+	if mapID != 5 || len(rooms) != 2 || rooms[1].Name != "Living Room" {
+		t.Fatalf("reloaded rooms = (%+v, mapID=%d)", rooms, mapID)
+	}
+	st, ei := c2.StationInfo()
+	if pct, ok := st.EffectiveWaterPercent(); !ok || pct != 80 {
+		t.Errorf("reloaded water = (%d, %v), want (80, true)", pct, ok)
+	}
+	if !ei.WaterEmpty || !strings.Contains(ei.Summary, "E6011") {
+		t.Errorf("reloaded errors = %+v", ei)
+	}
+	if c2.State().Battery != 92 || c2.State().Status != "docked" {
+		t.Errorf("reloaded state = %+v", c2.State())
+	}
 }
